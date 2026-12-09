@@ -79,12 +79,17 @@ function freshAssets(manifest,entry,loaded) {
 
 export function verifyBoundaries(sample,manifest,actions) {
   const loaded = new Set();
+  const teacher = sample.station === 'review';
+  const initial = teacher ? [manifest.shell,manifest.features.review] : [manifest.shell];
   for (const time of sample.timeline.segments) {
     const scripts = new Set(sample.timeline.resources
       .filter(r => r.step === time.step && r.name.endsWith('.js') && r.name !== manifest.worker)
       .map(r => r.name).filter(name => !loaded.has(name)));
-    const entry = {home:manifest.shell,analysis:manifest.features.analysis,teacher:manifest.features.review}[time.step];
-    const expected = entry ? freshAssets(manifest,entry,loaded) : [];
+    const entry = {home:initial,analysis:[manifest.features.analysis],
+      teacher:[manifest.features.review]}[time.step];
+    const expected = entry
+      ? [...new Set(entry.flatMap(name => [...freshAssets(manifest,name,loaded)])).values()]
+      : [];
     if (expected.length !== scripts.size || expected.some(name => !scripts.has(name))) {
       throw new Error('脚本加载不符合阶段 ' + time.step + '：' + [...scripts].join(','));
     }
@@ -99,7 +104,19 @@ export function verifyBoundaries(sample,manifest,actions) {
   const analysisRequests = sample.timeline.resources.filter(row => row.name.startsWith('js/') && row.step === 'idle');
   if (analysisRequests.length) throw new Error('空闲阶段出现脚本传输');
   const tileRequests = sample.http.filter(row => row.path.startsWith('/tiles/'));
-  if (!tileRequests.length || tileRequests.some(row => row.bytes <= 0)) throw new Error('未观察到实际图块');
+  const needsTile = actions.includes('inspect') || actions.includes('detail');
+  if (needsTile && (!tileRequests.length || tileRequests.some(row => row.bytes <= 0))) {
+    throw new Error('未观察到实际图块');
+  }
+  if (teacher) {
+    const summaries = sample.timeline.resources.filter(row => row.name === 'api/summary');
+    const lists = sample.timeline.resources.filter(row => row.name === 'api/reviews');
+    const earlyTiles = sample.timeline.resources.filter(row =>
+      row.name.startsWith('tiles/') && ['home','page'].includes(row.step));
+    if (summaries.filter(row => row.step === 'home').length !== 1) throw new Error('教师首屏缺少班级汇总');
+    if (lists.some(row => row.step === 'home')) throw new Error('首开汇总下载了记录清单');
+    if (earlyTiles.length) throw new Error('汇总或翻页阶段出现图块传输');
+  }
 }
 
 export function totals(sample) {
@@ -111,6 +128,12 @@ export function totals(sample) {
   }
   total.homeBytes += sample.timeline.navigation;
   total.blocking = sample.timeline.tasks.reduce((sum,item) => sum + item.blocking,0);
+  total.summaryBytes = sample.timeline.resources
+    .filter(row => row.name === 'api/summary').reduce((sum,row) => sum + row.bytes,0);
+  total.listBytes = sample.timeline.resources
+    .filter(row => row.name === 'api/reviews').reduce((sum,row) => sum + row.bytes,0);
+  total.detailApiBytes = sample.timeline.resources
+    .filter(row => row.name.startsWith('api/reviews/')).reduce((sum,row) => sum + row.bytes,0);
   total.workerBytes = sample.workerBytes;
   return total;
 }

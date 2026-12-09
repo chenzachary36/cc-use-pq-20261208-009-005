@@ -10,7 +10,8 @@ import {verifyBoundaries,totals} from './trace.js';
 
 export const limits = Object.freeze({
   initialGzip:12000,allScriptGzip:24000,homeMs:5000,homeBytes:205000,
-  inspectMs:5000,analysisMs:3000,submitMs:4000,teacherMs:7000,blocking:600,workerBytes:9000,
+  inspectMs:5000,analysisMs:3000,submitMs:4000,pageMs:5000,detailMs:5000,
+  reviewMs:4000,summaryBytes:2500,listBytes:16000,blocking:600,workerBytes:9000,
 });
 
 function budgets(input={}) {
@@ -55,6 +56,7 @@ export function evaluate(manifest,plan,samples,input) {
       if (!isDeepStrictEqual(item.timeline.segments.map(segment => segment.step),expected)) {
         throw new Error('样本的实际轨迹不符');
       }
+      if ((item.station === 'review') !== work.teacher) throw new Error('样本站点与工况不符');
       verifyBoundaries(item,manifest,work.actions);
     }
     const totalsPerSample = entries.map(totals);

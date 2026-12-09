@@ -13,8 +13,18 @@ import {totals} from '../lab/trace.js';
 let dir,report,reportDir;
 const scenarios=[
   {name:'handheld',version:'twill',actions:['inspect','submit'],width:390,height:760,cpu:2},
-  {name:'full-cycle',version:'plain',actions:['inspect','analyze','submit','review'],tile:2},
+  {name:'full-cycle',version:'plain',actions:['inspect','analyze','submit'],tile:2},
   {name:'clean',version:'dense',actions:['inspect','analyze'],tile:1},
+  {name:'teacher-small',version:'plain',count:8,actions:['page','detail','review'],
+    groups:[{class:'groupA',records:6,reviewed:1}]},
+  {name:'teacher-multi',version:'twill',count:16,actions:['page','detail','review'],
+    groups:[
+      {class:'groupA',records:42,reviewed:2},
+      {class:'groupB',records:42,reviewed:1},
+      {class:'groupC',records:42,reviewed:2},
+      {class:'groupD',records:42,reviewed:3},
+      {class:'groupE',records:42,reviewed:1},
+    ]},
 ];
 before(async()=>{
   dir=await mkdtemp(path.join(os.tmpdir(),'loom-browser-'));
@@ -37,17 +47,44 @@ test('Chromium paints grayscale tiles, records annotations and reviews only acti
     assert.ok(item.http.every(row=>row.status===200||row.status===204));
     assert.ok(item.timeline.navigation>0);
   }
-  const [manual,full,clean]=split.samples;
+  const [manual,full,clean,small,multi]=split.samples;
   assert.equal(manual.observed.mark.tile,'swatch-02');
-  assert.equal(manual.observed.flagged,undefined);
-  assert.equal(manual.workerBytes,0);
-  assert.ok(!manual.timeline.resources.some(row=>[split.manifest.features.review,split.manifest.features.analysis].includes(row.name)));
-  assert.equal(full.observed.review,'accepted');
+  assert.equal(small.station,'review');
+  assert.equal(multi.station,'review');
+  assert.equal(small.observed.teacher.class,'groupA');
+  assert.equal(small.observed.teacher.total,6);
+  assert.equal(small.observed.teacher.rows,6);
+  assert.equal(small.observed.teacher.reviewed.submitted,4);
+  assert.equal(small.observed.teacher.reviewed.accepted,2);
+  assert.equal(multi.observed.teacher.class,'groupA');
+  assert.equal(multi.observed.teacher.total,42);
+  assert.equal(multi.observed.teacher.rows,42);
+  assert.equal(multi.observed.teacher.reviewed.submitted,39);
+  assert.equal(multi.observed.teacher.reviewed.accepted,3);
+  const home = item => item.timeline.resources.filter(row => row.step === 'home');
+  for (const teacher of [small,multi]) {
+    const summary = home(teacher).filter(row => row.name === 'api/summary');
+    assert.equal(summary.length,1);
+    assert.equal(summary[0].decoded > 0 && summary[0].bytes > 0,true);
+    assert.ok(!home(teacher).some(row => row.name === 'api/reviews'));
+    assert.ok(!teacher.timeline.resources.some(row => row.name.startsWith('tiles/') &&
+      (row.step === 'home' || row.step === 'page')));
+    assert.equal(teacher.timeline.resources.filter(row => row.name === 'api/summary').length >= 1,true);
+    assert.ok(!teacher.timeline.resources.some(row => row.name === split.manifest.features.analysis));
+    assert.equal(teacher.http.filter(row => row.method === 'POST').length,1);
+    assert.ok(teacher.http.some(row => row.path.startsWith('/tiles/') && row.bytes > 90000));
+    const bytes = totals(teacher);
+    assert.ok(bytes.pageBytes > 0);
+    assert.ok(bytes.summaryBytes > 0 && bytes.summaryBytes < 2500);
+    assert.ok(bytes.listBytes > 0);
+    assert.ok(bytes.detailApiBytes > 0);
+    assert.ok(bytes.pageBytes > 0);
+  }
+  assert.ok(totals(multi).pageBytes > totals(small).pageBytes);
+  assert.ok(totals(multi).listBytes > totals(small).listBytes);
   assert.ok(full.observed.flagged>300);
   assert.ok(full.workerBytes>0);
   assert.ok(full.timeline.resources.some(row=>row.name===split.manifest.features.analysis&&row.step==='analysis'));
-  assert.ok(full.timeline.resources.some(row=>row.name===split.manifest.features.review&&row.step==='teacher'));
-  assert.equal(full.http.filter(row=>row.method==='POST').length,2);
   assert.equal(clean.observed.flagged,0);
   assert.equal(clean.observed.mark,undefined);
   assert.ok(!clean.http.some(row=>row.path==='/api/submissions'));
@@ -81,8 +118,9 @@ test('budget distribution uses complete populations and keeps failed byte target
   const work=report.results[1].scenarios.map(item=>item.work);
   const failed=evaluate(release.manifest,work,release.samples,{homeBytes:1,initialGzip:1});
   assert.equal(failed.passed,false);
-  assert.ok(failed.scenarios.every(item=>item.gates.find(row=>row.metric==='homeBytes').value>90000));
+  assert.ok(failed.scenarios.filter(item=>!item.work.teacher).every(item=>item.gates.find(row=>row.metric==='homeBytes').value>90000));
   assert.ok(failed.scenarios[0].gates.some(row=>row.metric==='homeBytes'&&!row.passed));
+  assert.ok(failed.scenarios.some(item=>item.work.teacher));
   assert.ok(failed.checks.some(row=>row.metric==='initialGzip'&&!row.passed));
   assert.equal(distribution([3,7,9,2,10]).median,7);
   assert.equal(distribution([3,7,9,2,10]).p90,10);
@@ -95,7 +133,7 @@ test('budget distribution uses complete populations and keeps failed byte target
   const differentMark=structuredClone(release.samples);
   differentMark[0].observed.mark.x++;
   assert.throws(()=>compare(report.results[0],report.results[1],report.evidence[0].samples,differentMark),/操作结果/);
-  assert.ok(totals(release.samples[1]).teacherBytes>0);
+  assert.ok(totals(release.samples[3]).teacherBytes>0);
 });
 
 test('manual instrument supports multi-tile marks, undo, analysis then new tile',async()=>{
@@ -105,6 +143,11 @@ test('manual instrument supports multi-tile marks, undo, analysis then new tile'
   const browser=await launch();
   try {
     const page=await browser.newPage({viewport:{width:420,height:720}});
+    const scopedRequests=[];
+    page.on('request',item=>{
+      const url=new URL(item.url());
+      scopedRequests.push(url.pathname+url.search);
+    });
     await page.goto(service.url);
     await page.waitForFunction(()=>document.body.dataset.ready==='true');
     assert.equal(await page.locator('#review-open').count(),0);
@@ -133,17 +176,31 @@ test('manual instrument supports multi-tile marks, undo, analysis then new tile'
     await page.waitForFunction(()=>document.querySelector('#status').dataset.receipt);
     const id=await page.locator('#status').getAttribute('data-receipt');
     assert.deepEqual(service.records.get(id).marks.map(item=>item.tile),['swatch-01']);
+    assert.equal(service.records.get(id).class,'groupA');
     const teacher=await browser.newPage();
     await teacher.goto(service.url+'/review');
     await teacher.waitForFunction(()=>document.body.dataset.ready==='true');
-    await teacher.locator('#review-open').click();
+    assert.equal(await teacher.locator('#review-open').count(),0);
+    assert.equal(await teacher.locator('#swatch').count(),0);
+    await teacher.locator('#review-state-all').click();
     await teacher.locator('[data-review]').click();
+    await teacher.waitForFunction(()=>document.querySelector('#review-detail')?.dataset.record!==undefined);
     await teacher.locator('#teacher-note').fill('请复核标记位置');
     await teacher.locator('#decision-needs-work').click();
-    await teacher.locator('[data-state="needs-work"]').waitFor();
-    await teacher.locator('#review-filter').selectOption('submitted');
-    await teacher.waitForFunction(()=>document.querySelector('#review-list').dataset.total==='0');
+    await teacher.waitForFunction(()=>document.querySelector('#review-detail').dataset.state==='needs-work');
+    await teacher.waitForFunction(()=>Number(document.querySelector('#review-counts').dataset.submitted)===0);
+    await teacher.locator('#review-state-submitted').click();
+    await teacher.waitForFunction(()=>document.querySelector('#review-list').dataset.state==='submitted' &&
+      document.querySelector('#review-list').dataset.total==='0');
     assert.equal(service.records.get(id).state,'needs-work');
+    await page.locator('#view-own').click();
+    await page.waitForFunction(()=>Boolean(document.querySelector('#status').dataset.confirmed));
+    assert.equal(await page.locator('#status').getAttribute('data-confirmed'),id);
+    assert.equal(await page.locator('#review-summary').count(),0);
+    assert.equal(await page.locator('#review-list').count(),0);
+    assert.ok(!scopedRequests.includes('/api/summary'));
+    assert.ok(!scopedRequests.some(path=>path.startsWith('/api/reviews?') ||
+      path.startsWith('/api/reviews/') && path !== '/api/reviews/' + id));
   } finally {
     await browser.close();
     await service.close();

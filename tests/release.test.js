@@ -30,6 +30,11 @@ function send(url,{headers={},method='GET',body}={}) {
   });
 }
 
+const teacher = extra => ({'x-loom-role':'teacher',...extra});
+const student = (group,id) => ({
+  'x-loom-role':'student','x-loom-class':group,'x-loom-student':id,
+});
+
 test('split produces feature assets and worker; inline still keeps a standalone Worker',async()=>{
   const a=releaseSize(modular);
   const b=releaseSize(inline);
@@ -105,12 +110,16 @@ test('runtime serves exact published and binary assets with separate caching lif
 
 test('HTTP submission and review return explicit errors and current committed state',async()=>{
   const server=await startMill(path.join(directory,'modular'));
-  const json=(route,value)=>send(server.url+route,{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify(value)});
+  const json=(route,value,headers=teacher())=>send(server.url+route,
+    {method:'POST',headers:{'content-type':'application/json',...headers},body:JSON.stringify(value)});
   try {
     const post='/api/submissions';
-    const entry={student:'classA',roll:server.roll.id,request:'idempotent',marks:[]};
-    assert.equal((await send(server.url+post,{method:'POST',body:'no json'})).status,415);
-    assert.equal((await send(server.url+post,{method:'POST',headers:{'content-type':'application/json'},body:'{oops'})).status,400);
+    const entry={student:'classA',class:'groupA',roll:server.roll.id,request:'idempotent',marks:[]};
+    assert.equal((await send(server.url+post,{method:'POST',body:'no json',headers:teacher()})).status,415);
+    assert.equal((await send(server.url+post,{method:'POST',headers:{'content-type':'application/json'},
+      body:'{oops'})).status,401);
+    assert.equal((await send(server.url+post,{method:'POST',headers:{'content-type':'application/json',...teacher()},
+      body:'{oops'})).status,400);
     assert.equal((await json(post,{...entry,marks:[{tile:'unknown'}]})).status,400);
     assert.equal((await json(post,{...entry,roll:'other'})).status,409);
     assert.equal((await json(post,{...entry,student:'x'.repeat(40000)})).status,413);
@@ -119,36 +128,79 @@ test('HTTP submission and review return explicit errors and current committed st
     const data=JSON.parse(item.body);
     assert.equal(data.marked,0);
     assert.deepEqual(JSON.parse((await json(post,entry)).body),data);
-    const detail='/api/reviews/'+data.id;
+    assert.equal((await json(post,{...entry,class:'groupB'},student('groupB','classA'))).status,409);
+    assert.equal((await json(post,entry,student('groupA','classB'))).status,403);
+    assert.equal((await json(post,{...entry,class:'groupB'},student('groupB','classB'))).status,403);
+    const detail='/api/reviews/'+data.id+'?class=groupA';
     assert.equal((await json(detail,{revision:1,decision:'needs-work',note:''})).status,400);
     assert.equal((await json(detail,{revision:1,decision:'accepted'})).status,200);
     assert.equal((await json(detail,{revision:1,decision:'accepted'})).status,409);
-    const accepted=JSON.parse((await send(server.url+detail)).body);
+    const accepted=JSON.parse((await send(server.url+detail,{headers:teacher()})).body);
     assert.equal(accepted.revision,2);
     assert.equal(accepted.state,'accepted');
-    assert.equal(JSON.parse((await send(server.url+'/api/reviews?state=accepted')).body).length,1);
-    assert.deepEqual(JSON.parse((await send(server.url+'/api/reviews?state=submitted')).body),[]);
-    assert.equal((await send(server.url+'/api/reviews?state=invalid')).status,400);
-    assert.equal((await send(server.url+'/api/reviews/%FF')).status,400);
+    const summary=JSON.parse((await send(server.url+'/api/summary',{headers:teacher()})).body);
+    assert.equal(summary.total,1);
+    assert.equal(summary.classes[0].class,'groupA');
+    const scoped=JSON.parse((await send(server.url+'/api/summary?class=groupA',{headers:teacher()})).body);
+    assert.equal(scoped.class,'groupA');
+    assert.equal(scoped.states.accepted,1);
+    const listing=JSON.parse((await send(server.url+'/api/reviews?class=groupA&state=accepted',
+      {headers:teacher()})).body);
+    assert.equal(listing.items.length,1);
+    assert.equal(listing.items[0].class,'groupA');
+    assert.equal(listing.next,null);
+    assert.equal((await send(server.url+'/api/reviews?class=groupA&state=invalid',{headers:teacher()})).status,400);
+    assert.equal((await send(server.url+'/api/reviews?class=groupA&limit=0',{headers:teacher()})).status,400);
+    const other=JSON.parse((await send(server.url+'/api/reviews?class=groupB',{headers:teacher()})).body);
+    assert.equal(other.items.length,0);
+    const plain='/api/reviews/'+data.id;
+    assert.equal((await send(server.url+plain,{headers:teacher()})).status,400);
+    const own=JSON.parse((await send(server.url+plain,{headers:student('groupA','classA')})).body);
+    assert.equal(own.id,data.id);
+    assert.ok(!Object.hasOwn(own,'marks'));
+    assert.equal((await send(server.url+plain,{headers:student('groupB','classA')})).status,403);
+    assert.equal((await send(server.url+plain,{headers:student('groupA','classB')})).status,403);
+    assert.equal((await send(server.url+plain)).status,401);
+    assert.equal((await send(server.url+plain+'?class=groupB',{headers:teacher()})).status,403);
+    assert.equal((await send(server.url+'/api/summary')).status,401);
+    assert.equal((await send(server.url+'/api/reviews/%FF',{headers:teacher()})).status,400);
   } finally {
     await server.close();
   }
 });
 
 test('configuration validates bounded dimensions, actions and unique workload names',()=>{
-  const input={name:'inspect',actions:['inspect','submit','review'],version:'twill'};
+  const input={name:'inspect',actions:['inspect','analyze','submit'],version:'twill'};
   const checked=workload(input);
   assert.equal(checked.count,8);
   assert.equal(checked.tile,2);
   assert.deepEqual(checked.actions,input.actions);
+  assert.equal(checked.teacher,false);
   assert.throws(()=>workload({...input,name:'bad name'}),/编号/);
-  assert.throws(()=>workload({...input,actions:['review']}),/轨迹/);
+  assert.throws(()=>workload({...input,actions:['submit']}),/轨迹/);
   assert.throws(()=>workload({...input,actions:['inspect','review']}),/轨迹/);
   assert.throws(()=>workload({...input,actions:['inspect','inspect']}),/轨迹/);
-  assert.throws(()=>workload({...input,actions:['inspect','submit','review','analyze']}),/轨迹/);
+  assert.throws(()=>workload({...input,actions:['inspect','submit','analyze']}),/轨迹/);
   assert.throws(()=>workload({...input,width:200}),/width/);
   assert.throws(()=>workload({...input,tile:10}),/tile/);
   assert.throws(()=>workload({...input,throughput:40}),/throughput/);
   assert.throws(()=>validatePlan([input,input]),/重复/);
   assert.throws(()=>validatePlan([]),/数量/);
+});
+
+test('teacher workloads bound classes, records and review balance',()=>{
+  const base={name:'teacher',actions:['page','detail','review'],version:'plain',
+    groups:[{class:'groupA',records:10,reviewed:2,returned:1}]};
+  const checked=workload(base);
+  assert.equal(checked.teacher,true);
+  assert.equal(checked.groups[0].class,'groupA');
+  assert.throws(()=>workload({...base,name:'teacher-summary',actions:['summary','detail']}),/轨迹/);
+  assert.throws(()=>workload({...base,actions:['page','review']}),/轨迹/);
+  assert.throws(()=>workload({...base,actions:['page','detail','review','inspect']}),/轨迹/);
+  assert.throws(()=>workload({...base,groups:[{class:'bad name',records:2}]}),/班级/);
+  assert.throws(()=>workload({...base,groups:[
+    {class:'groupA',records:2},{class:'groupA',records:2}]}),/重复/);
+  assert.throws(()=>workload({...base,groups:[{class:'groupA',records:2,reviewed:3}]}),/复核/);
+  assert.throws(()=>workload({...base,groups:[{class:'groupA',records:2,reviewed:1,returned:2}]}),/复核/);
+  assert.throws(()=>workload({...base,groups:[{class:'groupA',records:400}]}),/records/);
 });

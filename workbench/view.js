@@ -19,8 +19,20 @@ export function optionList(id,options) {
   return select;
 }
 
+let access = () => ({});
+
+export function useAccess(source) {
+  access = source;
+}
+
+function scopeHeaders() {
+  const value = access();
+  return value && typeof value === 'object' ? value : {};
+}
+
 export async function api(path,options={}) {
-  const response = await fetch(path,options);
+  const response = await fetch(path,{...options,
+    headers:{...scopeHeaders(),...(options.headers ?? {})}});
   const body = await response.json();
   if (!response.ok) throw new Error(body.error ?? '服务暂不可用');
   return body;
@@ -54,7 +66,8 @@ export function paint(canvas,shape,pixels,marks=[]) {
 }
 
 export async function tileBytes(roll,shape) {
-  const response = await fetch('/tiles/' + encodeURIComponent(roll) + '/' + encodeURIComponent(shape.id));
+  const response = await fetch('/tiles/' + encodeURIComponent(roll) + '/' + encodeURIComponent(shape.id),
+    {headers:scopeHeaders()});
   if (!response.ok) throw new Error('无法读取图块');
   const pixels = new Uint8Array(await response.arrayBuffer());
   if (pixels.length !== shape.width * shape.height) throw new Error('图块尺寸不一致');

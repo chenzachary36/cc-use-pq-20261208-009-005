@@ -5,6 +5,7 @@ import {gzipSync} from 'node:zlib';
 import {setTimeout as pause} from 'node:timers/promises';
 import {screen} from './screen.js';
 import {openRecords,RecordProblem,receipt} from './submissions.js';
+import {scope,teacherClass,studentRecord,studentSubmission} from './access.js';
 import {makeRoll,overview,renderTile} from './pattern.js';
 import {readRelease} from '../lab/publish.js';
 
@@ -92,12 +93,31 @@ export async function startMill(folder,options={}) {
         send(response,200,pixels.get(id),'application/octet-stream',{'Cache-Control':'private, max-age=300'});
         return;
       }
+      if (route === '/api/summary') {
+        const who = scope(request,'teacher');
+        const className = teacherClass(who,uri.searchParams.get('class'),{allowAll:true});
+        json(response,200,records.summary(className));
+        return;
+      }
       if (route === '/api/reviews') {
-        json(response,200,records.list(uri.searchParams.get('state')));
+        const who = scope(request,'teacher');
+        const className = teacherClass(who,uri.searchParams.get('class'));
+        json(response,200,records.list(className,uri.searchParams.get('state') || null,
+          uri.searchParams.get('cursor'),uri.searchParams.get('limit')));
         return;
       }
       if (route.startsWith('/api/reviews/')) {
-        json(response,200,records.get(decodeURIComponent(route.slice('/api/reviews/'.length))));
+        const id = decodeURIComponent(route.slice('/api/reviews/'.length));
+        const who = scope(request,request.headers['x-loom-role'] === 'student' ? 'student' : 'teacher');
+        const item = records.get(id);
+        if (who.role === 'student') {
+          studentRecord(who,item);
+          json(response,200,receipt(item));
+          return;
+        }
+        const className = teacherClass(who,uri.searchParams.get('class'));
+        if (item.class !== className) throw new RecordProblem(403,'超出班级范围');
+        json(response,200,item);
         return;
       }
       if (route === '/favicon.ico') {
@@ -115,7 +135,13 @@ export async function startMill(folder,options={}) {
       }
     } else if (request.method === 'POST') {
       if (route === '/api/submissions') {
+        const who = scope(request,request.headers['x-loom-role'] === 'student' ? 'student' : 'teacher');
         const body = await input(request);
+        if (who.role === 'student') studentSubmission(who,body);
+        else if (body.class !== undefined) {
+          const allowed = teacherClass(who,body.class);
+          if (body.class !== allowed) throw new RecordProblem(403,'超出班级范围');
+        }
         let item;
         try {
           item = await records.submit(body);
@@ -129,8 +155,12 @@ export async function startMill(folder,options={}) {
       }
       if (route.startsWith('/api/reviews/')) {
         const id = decodeURIComponent(route.slice('/api/reviews/'.length));
-        const item = await records.review(id,await input(request));
-        json(response,200,receipt(item));
+        const who = scope(request,'teacher');
+        const className = teacherClass(who,uri.searchParams.get('class'));
+        const item = records.get(id);
+        if (item.class !== className) throw new RecordProblem(403,'超出班级范围');
+        const updated = await records.review(id,await input(request));
+        json(response,200,receipt(updated));
         return;
       }
     } else {

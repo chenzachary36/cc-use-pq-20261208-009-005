@@ -56,6 +56,17 @@ export function overview(roll) {
   };
 }
 
+export function sampleMark(roll,tileIndex=0) {
+  const tile = roll.tiles[tileIndex];
+  if (!(tile?.witnesses.length)) {
+    const source = roll.tiles.find(item => item.witnesses.length);
+    const witness = source.witnesses[0];
+    return {tile:source.id,kind:witness.kind,x:witness.x,y:witness.y};
+  }
+  const witness = tile.witnesses[0];
+  return {tile:tile.id,kind:witness.kind,x:witness.x,y:witness.y};
+}
+
 function weave(x, y, tile, profile) {
   const grain = (x * 13 + y * 7 + tile.index * 11) % 13 - 6;
   const warp = (x + (profile.stride === 11 ? y : 0)) % profile.stride;
